@@ -330,6 +330,44 @@ def _session_dead(ctx: Ctx) -> list[dict]:
     return _sessions(ctx, cloudflare=False)
 
 
+def _session_refresh(ctx: Ctx) -> list[dict]:
+    """The latest refresh-session result that still needs a person.
+
+    A later success for the same host clears it. The row for
+    ``login.circle.so`` is the central session, which blocks every
+    ``*.circle.so`` refresh until someone signs the bot in.
+    """
+    since = ctx.now - timedelta(days=7)
+    rows = ctx.s.execute(select(
+        ActivityLog.community, ActivityLog.level, ActivityLog.summary,
+        ActivityLog.detail, ActivityLog.created_at,
+    ).where(
+        ActivityLog.kind == "session_refresh",
+        ActivityLog.created_at >= since,
+    ).order_by(ActivityLog.id.asc())).all()
+    latest: dict[str, tuple] = {}
+    for community, level, summary, detail, at in rows:
+        host = ((detail or {}).get("host") if isinstance(detail, dict) else None) or community
+        if host:
+            latest[host] = (level, summary, detail, at)
+    items = []
+    for host, (level, summary, detail, at) in latest.items():
+        status = (detail or {}).get("status") if isinstance(detail, dict) else None
+        if level == "success" or status == "refreshed":
+            continue
+        if host == "login.circle.so":
+            title = "Central Circle login needs a person"
+        else:
+            title = f"{host}: refresh-session {status or 'failed'}"
+        items.append(_item(
+            f"refresh:{host}", fingerprint(status, _shape(summary)),
+            title, detail=summary, at=at,
+            link={"section": "log", "q": "session_refresh"} if host == "login.circle.so"
+            else {"section": "monitoring", "q": host},
+        ))
+    return items
+
+
 def _session_cloudflare(ctx: Ctx) -> list[dict]:
     return _sessions(ctx, cloudflare=True)
 
@@ -540,7 +578,7 @@ def _log_problems(ctx: Ctx) -> list[dict]:
         # export and join have rules of their own -- except a join *error*
         # (the browser died mid-visit): no row-based rule sees it, and hiding
         # it let one host loop for three days (2026-11-24..27) unseen.
-        or_(ActivityLog.kind.notin_(("export", "join")),
+        or_(ActivityLog.kind.notin_(("export", "join", "session_refresh")),
             and_(ActivityLog.kind == "join", ActivityLog.level == "error")),
     ).order_by(ActivityLog.id.desc()).limit(2000)).all()
     post_ids = {audit.get("post_id") for kind, _, _, _, _, audit in rows
@@ -634,8 +672,17 @@ RULES: list[Rule] = [
          "Log in to the community as the account shown and save a fresh session with the "
          "extension (or paste the cookies into the community card). Another account will not "
          "work: it is not a member there. Account not recorded — set it on the community card. "
-         "Account no longer in use — join again with an active join bot account.",
+         "Account no longer in use — join again with an active join bot account. "
+         "The droplet also tries refresh-session on its own; when that stops, the next rule says why.",
          _session_dead),
+    Rule("session_refresh", "warn", "Session refresh needs a person",
+         "The droplet tried to sign the stored account back in and stopped. "
+         "Central login or Turnstile: sign the bot in on the Mac and carry the central session "
+         "over (docs/joining.md). A community that signs in on its own site needs an account there; "
+         "it is not retried in a loop. A retired or missing account: set CIRCLE_EMAIL__<slug> and "
+         "CIRCLE_PASSWORD__<slug> in /etc/warmr/warmr-join.env, or join again with account 4. "
+         "The same host is not tried again until the cooldown passes.",
+         _session_refresh),
     Rule("watch_cookie_feed", "warn", "Feed access fails after a recent readable scan",
          "The recent scan read spaces with credentials unchanged since that scan. "
          "Check the feed error and community permissions; successful scanning does not prove every endpoint is accessible.",

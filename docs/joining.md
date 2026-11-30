@@ -220,6 +220,83 @@ What `warmr-1` had and its replacement lacked, in order:
   `/internal_api/pundit_users` for the account's own space; it is not read as
   membership, and its cookies are not stored as a community session.
 
+## Refreshing an expired session
+
+When a community we already belong to loses its session
+(`circle_connections.state` is `session_expired`, or the feed watcher last
+answered `unauthorized` or `moved` to `/users/sign_out`), the droplet signs
+that same account back in and stores a new session. This is not a join. It
+does not clear `settings.community_intake_state` and there is no `--force`.
+
+The command is `circle-leads refresh-session`. The join timer runs it after
+each join (`deploy/droplet/warmr-join-run.sh`): at most two hosts, then it
+waits. A host that failed is skipped for six hours (`REFRESH_SESSION_COOLDOWN_HOURS`).
+Naming `--host` tries that connection immediately, including one that is paused.
+
+```sh
+# on the droplet, same environment as the timer
+systemd-run --wait --pipe --collect -p User=warmr -p WorkingDirectory=/var/lib/warmr \
+  -p EnvironmentFile=/etc/warmr/warmr.env -p EnvironmentFile=/etc/warmr/warmr-join.env \
+  -p Environment=CIRCLE_GOVERNOR_FILE=/var/lib/warmr/circle-governor.json \
+  /opt/warmr/current/venv/bin/circle-leads refresh-session --dry-run
+
+/opt/warmr/current/venv/bin/circle-leads refresh-session --host community.freelancemvp.com
+```
+
+`--host` is the connection host (the custom domain when the community has one),
+not a `*.circle.so` alias.
+
+**Which account.** The per-host pair wins when both are set:
+`CIRCLE_EMAIL__<slug>` and `CIRCLE_PASSWORD__<slug>` in
+`/etc/warmr/warmr-join.env` (mode `root:warmr 640`, same file as
+`CIRCLE_EMAIL4`). `<slug>` is the connector's slug (`community.freelancemvp.com`
+→ `freelancemvp`). Setting only one of the two is an error; it does not fall
+through to another account. Otherwise the account is the connection's
+`member_label`, then `communities.join_account` for that same host (not
+whatever `circle_connections.community_id` points at), then the session label.
+That account's `CIRCLE_EMAILn` / `CIRCLE_PASSWORDn` are typed. Accounts 1–3
+are retired: the refresh stops and Attention says so, instead of signing in
+as someone else. The password and the cookie values are never written to the
+log or to Attention.
+
+**How it signs in.**
+
+- `*.circle.so` opens only `https://login.circle.so/sign_in?request_host=<host>`,
+  and only when the droplet browser still holds the central session. A full
+  email-and-code login on one of these ends the bot's other central sessions,
+  so it is not attempted. A dead central session or a Turnstile checkbox stops
+  the whole `*.circle.so` sweep. Sign the bot in on the Mac and carry the
+  session over (the two lines at the top of this page). Attention shows
+  "Central Circle login needs a person".
+- A custom domain tries that central entry first. If it does not sign in, one
+  visit to `https://<host>/users/sign_in` types the email and password and,
+  when Circle asks, the code from the bot mailbox (`CIRCLE_MAIL_USER`,
+  `CIRCLE_MAIL_APP_PASSWORD`). The password is typed only on that host. A
+  redirect to a non-Circle site stops as `external_login`. Turnstile stops as
+  `challenge_stop`. Neither is tried again in the same run.
+
+**What a success writes.** The new cookies are checked with Circle first. A
+401 leaves the stored row untouched. Any other answer is saved under the
+connection host (`connect_host`, `record_result`, `apply_session_check`), the
+watch row goes back to `mode=cookie` with `consecutive_errors=0` and a cleared
+`unauthorized` / `moved` answer, and a scan is queued at priority 0. A pause
+that exists because the session was dead is set back to `normal`. A pause of
+a community whose session was fine is left paused. Notes containing
+`[keep paused]` are left paused even after a successful refresh; `--host`
+still refreshes that one host.
+
+Add a per-host password on the droplet, then restart nothing else: the next
+timer run reads the file. `systemctl daemon-reload` is only needed after
+`deploy_release.sh` replaces the unit.
+
+```sh
+sudoedit /etc/warmr/warmr-join.env
+# CIRCLE_EMAIL__freelancemvp=bot@example.com
+# CIRCLE_PASSWORD__freelancemvp=...
+sudo chown root:warmr /etc/warmr/warmr-join.env
+sudo chmod 640 /etc/warmr/warmr-join.env
+```
+
 ## On the Mac (2026-11-06 to 2026-11-09, now the fallback)
 
 While the droplet had no sign-in, the same walk ran on the Mac against a

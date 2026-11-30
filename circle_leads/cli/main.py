@@ -498,6 +498,85 @@ def auto_join_cmd(ctx, limit, host, space_id, screenshot_dir, dry_run, account, 
         )
 
 
+@cli.command("refresh-session")
+@click.option("--host", default=None,
+              help="One connection host (a URL or a bare host). Includes a paused host and "
+                   "ignores the failure cooldown.")
+@click.option("--limit", type=int, default=None,
+              help="Max hosts this run (default 2, or REFRESH_SESSION_LIMIT, at most 10).")
+@click.option("--include-paused", is_flag=True,
+              help="Also refresh paused hosts whose session is not what paused them. "
+                   "Does not clear a pause that is not the dead session, and does not "
+                   "clear a pause whose notes contain [keep paused].")
+@click.option("--dry-run", is_flag=True, help="Show what would be refreshed. No browser.")
+@click.option("--cdp-url", default=None, help="The droplet browser (default http://127.0.0.1:9222).")
+@click.option("--cooldown-hours", type=float, default=None,
+              help="Skip a host that failed inside this many hours (default 6, or "
+                   "REFRESH_SESSION_COOLDOWN_HOURS). --host ignores it.")
+@click.option("--screenshot-dir", default=None, help="Save a screenshot when a visit stops.")
+@click.option("--code-timeout", type=int, default=420, show_default=True,
+              help="Seconds to wait for Circle's emailed code on a custom domain.")
+@click.pass_context
+def refresh_session_cmd(ctx, host, limit, include_paused, dry_run, cdp_url, cooldown_hours,
+                        screenshot_dir, code_timeout):
+    """Sign an already-joined community back in when its session has died.
+
+    Uses the droplet browser (warmr-browser) and the account that owns the
+    membership. ``*.circle.so`` is entered only through the central session
+    already in that browser. A custom domain tries that first, then the
+    community's own sign-in page. Passwords and cookie values are not printed.
+
+    \b
+      circle-leads refresh-session --dry-run
+      circle-leads refresh-session --host community.freelancemvp.com
+      circle-leads refresh-session --limit 2
+    """
+    from circle_leads.session_refresh import open_cdp_browser, run_refresh
+
+    class _LazyBrowser:
+        def __init__(self):
+            self.inner = None
+
+        def login(self, one_host, email, password):
+            if self.inner is None:
+                self.inner = open_cdp_browser(
+                    cdp_url=cdp_url, screenshot_dir=screenshot_dir, code_timeout=code_timeout,
+                )
+                self.inner.__enter__()
+            return self.inner.login(one_host, email, password)
+
+        def close(self):
+            if self.inner is not None:
+                self.inner.close()
+                self.inner = None
+
+    try:
+        report = run_refresh(
+            ctx.obj["db"], host=host, include_paused=include_paused, limit=limit,
+            cooldown_hours=cooldown_hours, dry_run=dry_run,
+            browser=None if dry_run else _LazyBrowser(),
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if report.dry_run:
+        if not report.planned:
+            click.echo("No sessions to refresh.")
+            return
+        for item in report.planned:
+            who = item.account_key or item.source or "—"
+            state = item.problem or item.reason
+            pause = "  unpause" if item.unpause else ""
+            click.echo(f"{item.host}  {item.route}  {who}  {state}{pause}")
+        return
+
+    if not report.outcomes:
+        click.echo("No sessions to refresh.")
+        return
+    for outcome in report.outcomes:
+        click.echo(f"{outcome.host}: {outcome.status} — {outcome.detail}")
+
+
 @cli.command("search-web")
 @click.argument("niche")
 @click.option("--free-only", is_flag=True, help="Only show communities marked free.")
