@@ -1,5 +1,5 @@
 [Unit]
-Description=Warmr joins: work the join queue as the bot account, in warmr-browser
+Description=Warmr joins, then refresh expired Circle sessions, in warmr-browser
 Documentation=https://github.com/warmr-dev/warmr_circle_scraper/blob/main/docs/joining.md
 After=network-online.target warmr-browser.service
 Wants=network-online.target warmr-browser.service
@@ -20,10 +20,13 @@ Environment=CIRCLE_GOVERNOR_FILE=/var/lib/warmr/circle-governor.json
 # working directory. Screenshots of every stop go to join-shots/.
 # One community a run, every 15 minutes (the timer): a new community is joined
 # within about 15 minutes, a backlog at most 4 an hour, under the 25-a-day cap.
-ExecStart=/opt/warmr/current/venv/bin/circle-leads auto-join --driver cdp --account 4 --limit 1 --screenshot-dir /var/lib/warmr/join-shots
-# A visit can wait up to 7 minutes for Circle's code. A run still going when
-# the timer fires again is not started twice (a oneshot unit is still active).
-TimeoutStartSec=30min
+# The same run then refreshes up to two expired sessions (see warmr-join-run.sh).
+# A join failure still runs the refresh; the join's exit status wins.
+ExecStart=/opt/warmr/current/deploy/droplet/warmr-join-run.sh
+# A visit can wait up to 7 minutes for Circle's code, and a refresh can wait
+# that long again for each of two hosts. A run still going when the timer
+# fires again is not started twice (a oneshot unit is still active).
+TimeoutStartSec=45min
 
 NoNewPrivileges=true
 PrivateTmp=true

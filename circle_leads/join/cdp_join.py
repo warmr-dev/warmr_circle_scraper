@@ -112,6 +112,16 @@ TURNSTILE_FRAME = "challenges.cloudflare.com"
 # account's personal space, never for the community being joined.
 CENTRAL_LOGIN_HOSTS = ("login.circle.so", "app.circle.so")
 
+
+def _circle_so_community(host: str) -> bool:
+    """A community on Circle's own domain, not a custom domain.
+
+    A password login on one of these ends the account's other central
+    sessions. Session refresh therefore never types a password here.
+    """
+    name = (host or "").lower().strip(".")
+    return name == "circle.so" or name.endswith(".circle.so")
+
 # --- page scripts ------------------------------------------------------------------
 # Module constants, not inline strings: the tests' fake page answers by
 # identity, so what the walk asks the page stays visible in one place.
@@ -631,6 +641,12 @@ class _Walk:
         """
         here = self._url()
         host = (urlparse(here).hostname or "").lower()
+        if getattr(self, "_credential_hosts", "circle") == "community":
+            # Session refresh of a custom domain types the password only on
+            # that host. login.circle.so and any other host are refused: a
+            # full central re-login ends the bot's other *.circle.so sessions.
+            if host not in {self.community_host, f"www.{self.community_host}"}:
+                raise _ForeignLogin(host or "an unknown page")
         if not is_circle_host(here, self.community_host):
             if not host or not self._member_state()["api"]:
                 raise _ForeignLogin(host or "an unknown page")
@@ -851,6 +867,179 @@ class _Walk:
             return self._done("needs_login", "Submitted login but still signed out (wrong password "
                                              "on this host?).", tag="still-logged-out")
         return None
+
+    # --- refresh an expired member session ------------------------------------------------
+
+    def refresh(self) -> EgoJoinResult:
+        """Sign this already-joined community back in and capture its cookies.
+
+        ``*.circle.so`` uses only the central entry. A full email-and-code
+        login on one of those communities ends the account's sessions in the
+        others, so a dead central session stops (``needs_central_login``, or
+        ``challenge_stop`` when Turnstile is on the page). Nothing is retried.
+
+        A custom domain tries the central entry first, then exactly one visit
+        to that community's ``/users/sign_in`` (email, password, emailed
+        code). A non-Circle identity provider is ``external_login``. A
+        Turnstile checkbox is ``challenge_stop``. Neither is tried again.
+        """
+        opened = self._navigate(self.url)
+        if opened:
+            return self._done(opened["status"], opened["detail"])
+        self._settle()
+        if self._central_entry():
+            return self._refresh_captured()
+        if _circle_so_community(self.community_host):
+            return self._central_session_dead()
+        return self._refresh_local_once()
+
+    def _central_session_dead(self) -> EgoJoinResult:
+        """The browser's Circle-wide session did not sign this host in.
+
+        One look at the page. A challenge is recorded and not retried; the
+        password is not typed.
+        """
+        if self._challenge_visible():
+            return self._done(
+                "challenge_stop",
+                "Central Circle login asks for a human check (Turnstile). "
+                "Stopped; nothing was retried and no password was typed. "
+                "Sign the bot in on the Mac and carry the central session over.",
+                tag="refresh-central-challenge",
+            )
+        return self._done(
+            "needs_central_login",
+            "The browser's central Circle session did not sign this *.circle.so "
+            "community in. A full email-and-code login here would end the bot's "
+            "other central sessions, so it was not attempted. Sign the bot in "
+            "on the Mac and carry the central session over.",
+            tag="refresh-needs-central",
+        )
+
+    def _challenge_visible(self) -> bool:
+        if self._turnstile_shown():
+            return True
+        try:
+            return bool(self._page_state().get("challenge"))
+        except Exception:  # noqa: BLE001 - a mid-navigation page is not a second try
+            return False
+
+    def _refresh_local_once(self) -> EgoJoinResult:
+        """One community-local sign-in. Not called for ``*.circle.so``."""
+        target = f"https://{self.community_host}/users/sign_in"
+        opened = self._navigate(target)
+        if opened:
+            return self._done(
+                "needs_login",
+                f"Could not open {target}: {opened['detail']}",
+            )
+        self._settle()
+        if self._challenge_visible():
+            return self._done(
+                "challenge_stop",
+                "Cloudflare asks to verify a human on the community login page "
+                "(Turnstile). Stopped; nothing was retried.",
+                tag="refresh-challenge",
+            )
+        here = (urlparse(self._url()).hostname or "").lower()
+        if here and here not in {self.community_host, f"www.{self.community_host}"}:
+            return self._off_community_host(here)
+        previous = getattr(self, "_credential_hosts", "circle")
+        self._credential_hosts = "community"
+        try:
+            login = self._attempt_login(on_login_page=True)
+        finally:
+            self._credential_hosts = previous
+        if login.get("foreign"):
+            return self._off_community_host(str(login["foreign"]))
+        if login.get("challenge"):
+            return self._done(
+                "challenge_stop",
+                "Cloudflare asks to verify a human on the community login form "
+                "(Turnstile checkbox) and Continue stayed disabled. Stopped; "
+                "nothing was retried.",
+                tag="refresh-challenge",
+            )
+        if not login.get("ok"):
+            return self._done(
+                "needs_login",
+                f"Automatic login failed ({login.get('reason')}).",
+                tag="refresh-login-failed",
+            )
+        self._settle()
+        landed = (urlparse(self._url()).hostname or "").lower()
+        if landed and landed not in {self.community_host, f"www.{self.community_host}"}:
+            return self._off_community_host(landed)
+        if self._on_code_page():
+            stopped = self._code_step("at sign-in", member=False)
+            if stopped:
+                return stopped
+        if self._challenge_visible():
+            return self._done(
+                "challenge_stop",
+                "A challenge appeared right after login. Stopped; nothing was retried.",
+                tag="refresh-challenge-after-login",
+            )
+        state = self._page_state()
+        member = self._member_state()
+        if member.get("other_account"):
+            return self._done(
+                "wrong_account",
+                "After login a different Circle account is signed in.",
+            )
+        if (not member.get("logged_in")) if member["api"] else state.get("hasLogin"):
+            return self._done(
+                "needs_login",
+                "Submitted login but still signed out.",
+                tag="refresh-still-logged-out",
+            )
+        return self._refresh_captured()
+
+    def _off_community_host(self, host: str) -> EgoJoinResult:
+        """The sign-in left the community. Do not type anything there."""
+        name = (host or "an unknown page").lower()
+        if name == "circle.so" or name.endswith(".circle.so"):
+            return self._done(
+                "needs_central_login",
+                f"Sign-in left {self.community_host} for {name}. A full login on "
+                "Circle's central host would end the bot's other central sessions, "
+                "so it was not attempted.",
+                tag="refresh-left-for-central",
+            )
+        return self._done(
+            "external_login",
+            f"The community signs in through its own site ({name}), not Circle. "
+            "The bot never types the Circle login outside Circle.",
+            tag="refresh-external-login",
+        )
+
+    def _refresh_captured(self) -> EgoJoinResult:
+        """Cookies for the connection host only. Central-login cookies are empty."""
+        here = (urlparse(self._url()).hostname or "").lower()
+        if here not in {self.community_host, f"www.{self.community_host}"}:
+            back = self._navigate(f"https://{self.community_host}/")
+            if back:
+                return self._done(
+                    "needs_login",
+                    f"Signed in, but could not return to {self.community_host} "
+                    f"to read its cookies: {back['detail']}",
+                )
+            self._settle()
+        cookies = self._session_cookies()
+        if not cookies:
+            return self._done(
+                "incomplete_cookies",
+                f"No member session cookies on {self.community_host}. Nothing was stored.",
+            )
+        stored = [
+            {"name": c["name"], "value": c["value"], "domain": self.community_host}
+            for c in cookies
+        ]
+        return self._done(
+            "refreshed",
+            f"Signed in on {self.community_host}.",
+            cookies=stored,
+        )
 
     # --- the profile step -----------------------------------------------------------------
 
@@ -1244,3 +1433,24 @@ def join_community(page, url: str, *, email: str | None, password: str | None,
         logger.warning("join walk on %s failed: %s", url, exc, exc_info=True)
         return EgoJoinResult(status="driver_error",
                              detail=f"Driver error: {str(exc)[:300]}", screenshot=walk._shot("driver-error"))
+
+
+def refresh_community(page, url: str, *, email: str | None, password: str | None,
+                      fetch_code: Callable[[datetime], str | None] | None = None,
+                      screenshot_dir: str | None = None,
+                      now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> EgoJoinResult:
+    """Re-login one already-joined community and return its session cookies.
+
+    Same walk as :func:`join_community`, stopped once the account is signed
+    in. A page-level surprise comes back as ``driver_error``. Cookie values
+    are on the result only; they are not logged.
+    """
+    walk = _Walk(page, url, email=email, password=password, fetch_code=fetch_code,
+                 answer_profile=None, screenshot_dir=screenshot_dir, now=now)
+    try:
+        return walk.refresh()
+    except Exception as exc:  # noqa: BLE001 - one host must not kill the sweep
+        logger.warning("session refresh on %s failed: %s", url, type(exc).__name__)
+        return EgoJoinResult(status="driver_error",
+                             detail=f"Driver error: {type(exc).__name__}.",
+                             screenshot=walk._shot("refresh-driver-error"))

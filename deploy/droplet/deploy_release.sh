@@ -79,7 +79,12 @@ One community, by hand, first (replace <slug>) -- the same environment the timer
     -p Environment=CIRCLE_GOVERNOR_FILE=/var/lib/warmr/circle-governor.json \
     /opt/warmr/current/venv/bin/circle-leads auto-join --driver cdp --account 4 \
     --host <slug> --screenshot-dir /var/lib/warmr/join-shots
-Then every 15 minutes, one community a run:
+Then every 15 minutes, one community a run, then up to two expired sessions:
   systemctl enable --now warmr-join.timer
+One expired session, by hand (the connection host, not a *.circle.so alias):
+  systemd-run --wait --pipe --collect -p User=warmr -p WorkingDirectory=/var/lib/warmr \
+    -p EnvironmentFile=/etc/warmr/warmr.env -p EnvironmentFile=/etc/warmr/warmr-join.env \
+    -p Environment=CIRCLE_GOVERNOR_FILE=/var/lib/warmr/circle-governor.json \
+    /opt/warmr/current/venv/bin/circle-leads refresh-session --host <host>
 NEXT
 REMOTE
