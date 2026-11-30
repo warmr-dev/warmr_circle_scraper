@@ -1,3 +1,16 @@
+## 2026-11-30 — Эгресс Supabase: кэш requirements, watermark в процессе, bands для simhash
+
+- **Что:** Решение: не менять схему и не трогать `settings.community_intake_state`.
+  Requirements (3.8 KB) кэшируются в процессе на 5 минут (`REQUIREMENTS_CACHE_TTL`).
+  Watcher держит `recent_ids` в памяти и не выбирает его на каждом due.
+  Finish перечитывает mode/tier/счётчик ошибок/host/community id.
+  Near-duplicate ищет по band (порог Хэмминга тот же). Пустой poll очереди и
+  Attention не тянут широкие колонки. Оценка ~80 MB/день с текущих ~140–150.
+  Деплоя нет. Подробности в `docs/supabase-egress.md`.
+- **Зачем:** Free plan, после PR #76 всё ещё ~4.5 GB/месяц при потолке 5 GB.
+- **Результат:** в процессе (PR, без merge и без деплоя).
+- **Кто:** Cursor cloud agent.
+
 ## 2026-11-27 — Эгресс Supabase: меньше повторных чтений, публичный fast tier 5 минут
 
 - **Что:** Код больше не выкачивает целую строку `watch_state` / `communities`

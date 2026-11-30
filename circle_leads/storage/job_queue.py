@@ -50,11 +50,15 @@ def claim_next(db: Database) -> ScanJob | None:
                    ScanJob.claimed_at < stale)
             .values(state=JobState.QUEUED.value)
         )
-        candidate = s.scalar(
-            select(ScanJob)
+        # The queue is empty almost every pass. Select the columns the worker
+        # reads, not ``detail`` / ``result`` (text and JSON): with prepared
+        # statements off, naming those columns is part of every response.
+        candidate = s.execute(
+            select(ScanJob.id, ScanJob.kind, ScanJob.host, ScanJob.priority,
+                   ScanJob.attempts)
             .where(ScanJob.state == JobState.QUEUED.value)
             .order_by(ScanJob.priority, ScanJob.created_at)
-        )
+        ).first()
         if candidate is None:
             return None
         # Conditional claim: only succeeds if still queued (race-safe).
@@ -67,10 +71,15 @@ def claim_next(db: Database) -> ScanJob | None:
         )
         if res.rowcount != 1:
             return None  # someone else claimed it; try again next loop
-        s.flush()
-        s.refresh(candidate)
-        s.expunge(candidate)
-        return candidate
+        job = ScanJob(
+            kind=candidate.kind,
+            host=candidate.host,
+            priority=candidate.priority,
+            state=JobState.RUNNING.value,
+            attempts=(candidate.attempts or 0) + 1,
+        )
+        job.id = candidate.id
+        return job
 
 
 def complete(db: Database, job_id: int, *, result: dict, error: str | None = None) -> None:

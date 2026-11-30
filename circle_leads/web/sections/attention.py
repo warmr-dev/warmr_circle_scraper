@@ -719,8 +719,24 @@ RULES: list[Rule] = [
 RULES_BY_KEY = {rule.key: rule for rule in RULES}
 
 
+# Keys the rules actually read. The table also holds the ~4 KB requirements
+# override and the ~8 KB community-intake cursor; a full-table read pulled
+# both on every attention evaluation, including the badge poll.
+_SETTINGS_KEYS = (
+    "worker_heartbeat", "watcher_heartbeat",
+    "maintenance_recovery_heartbeat", "maintenance_communities_heartbeat",
+    "worker_runtime", "watcher_runtime",
+    "maintenance_recovery_runtime", "maintenance_communities_runtime",
+    "harvest_last_run", "harvest_last_finish", "harvest_last_error",
+    "icp_classification_last_finish", "icp_classification_last_error",
+    "join_type_last_finish", "join_type_last_error",
+)
+
+
 def _context(s: Session, now: datetime) -> Ctx:
-    settings = dict(s.execute(select(Setting.key, Setting.value)).all())
+    settings = dict(s.execute(
+        select(Setting.key, Setting.value).where(Setting.key.in_(_SETTINGS_KEYS))
+    ).all())
     runtime = {}
     for service in ("worker", "watcher", "maintenance_recovery", "maintenance_communities"):
         try:
