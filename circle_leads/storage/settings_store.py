@@ -6,6 +6,8 @@ worker reads it each run and decides whether enough time has passed.
 
 from __future__ import annotations
 
+import os
+import time
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
@@ -53,12 +55,19 @@ def get_setting(db: Database, key: str, default: str | None = None) -> str | Non
 def set_setting(db: Database, key: str, value: str | None) -> None:
     """Write ``key`` without reading it back first.
 
+    The requirements blob is cached in this process (see
+    ``get_requirements_override``). A write drops that entry so the same
+    process sees the new value on the next read; other processes pick it up
+    when their TTL ends.
+
     Heartbeats call this every minute per service (and write a ~1 KB runtime
     snapshot beside each beat). Loading the row before changing it fetched
     that snapshot over the wire on every beat. An UPDATE returns no rows; only
     a key seen for the first time costs an INSERT. A concurrent insert of the
     same new key retries as an update.
     """
+    if key == REQUIREMENTS_KEY:
+        _requirements_cache.pop(_requirements_cache_key(db), None)
     with db.session() as s:
         result = s.execute(
             update(Setting)
@@ -420,12 +429,52 @@ def mark_join_type_check_run(db: Database, *, now: datetime | None = None) -> No
 
 REQUIREMENTS_KEY = "requirements_override"
 
+# The override is about 4 KB and the worker used to read it on every empty-queue
+# pass (every few seconds). Five minutes matches the watcher's own reload.
+# ``REQUIREMENTS_CACHE_TTL=0`` turns the cache off.
+REQUIREMENTS_CACHE_TTL_S = 300
+_requirements_cache: dict[int, tuple[float, str | None]] = {}
+
+
+def _requirements_cache_ttl() -> float:
+    raw = os.environ.get("REQUIREMENTS_CACHE_TTL")
+    if raw is None or str(raw).strip() == "":
+        return float(REQUIREMENTS_CACHE_TTL_S)
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except ValueError:
+        return float(REQUIREMENTS_CACHE_TTL_S)
+
+
+def _requirements_cache_key(db: Database) -> str:
+    # Two Database objects can share one file (the dashboard tests build both).
+    # Keying on the object would hide a write made through the other one.
+    return getattr(db, "url", None) or str(id(db))
+
+
+def _cached_requirements_blob(db: Database) -> str | None:
+    ttl = _requirements_cache_ttl()
+    now = time.monotonic()
+    key = _requirements_cache_key(db)
+    if ttl > 0:
+        hit = _requirements_cache.get(key)
+        if hit is not None and now - hit[0] < ttl:
+            return hit[1]
+    raw = get_setting(db, REQUIREMENTS_KEY)
+    if ttl > 0:
+        _requirements_cache[key] = (now, raw)
+    return raw
+
 
 def get_requirements_override(db: Database) -> dict | None:
-    """Return the stored requirements override dict, or None if unset."""
+    """Return the stored requirements override dict, or None if unset.
+
+    The raw blob is cached per process for ``REQUIREMENTS_CACHE_TTL`` seconds
+    (default 300). ``set_setting`` drops the entry when this key is written.
+    """
     import json
 
-    raw = get_setting(db, REQUIREMENTS_KEY)
+    raw = _cached_requirements_blob(db)
     if not raw:
         return None
     try:

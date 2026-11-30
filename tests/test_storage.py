@@ -8,6 +8,7 @@ from circle_leads.storage.database import (
     hamming_distance,
     purge_community,
     simhash,
+    simhash_bands,
     upsert_post,
 )
 
@@ -70,6 +71,44 @@ def test_simhash_detects_near_duplicates():
     c = simhash("Completely unrelated text about gardening and flowers in spring")
     assert hamming_distance(a, b) <= 3
     assert hamming_distance(a, c) > 12
+
+
+def test_simhash_bands_share_a_piece_inside_the_threshold():
+    import random
+
+    rng = random.Random(0)
+    for threshold, flips in ((6, 6), (12, 12)):
+        for _ in range(200):
+            base = rng.randrange(2 ** 64)
+            mask = 0
+            for bit in rng.sample(range(64), flips):
+                mask |= 1 << bit
+            left = f"{base:016x}"
+            right = f"{base ^ mask:016x}"
+            pieces = dict(simhash_bands(left, threshold))
+            assert pieces
+            assert any(piece == right[start:start + len(piece)] for start, piece in pieces.items())
+
+
+def test_find_near_duplicate_ignores_unrelated_posts(db):
+    text = "We are looking for a senior backend engineer to help build our API."
+    with db.session() as s:
+        c = get_or_create_community(s, slug="acme", url="https://acme.circle.so")
+        for i in range(30):
+            upsert_post(s, community_id=c.id, record={
+                "source_content_id": f"other-{i}",
+                "content": f"Gardening note {i} about soil, rain and flowers in spring.",
+            })
+        upsert_post(s, community_id=c.id, record={"source_content_id": "p1", "content": text})
+        cid = c.id
+    with db.session() as s:
+        dup, _ = upsert_post(
+            s, community_id=cid,
+            record={"source_content_id": "p2", "content": text + " Thanks!"},
+        )
+        found = find_near_duplicate(s, dup)
+        assert found is not None
+        assert found.content  # deferred until read; the lead path does not need it
 
 
 def test_find_near_duplicate_across_spaces(db):

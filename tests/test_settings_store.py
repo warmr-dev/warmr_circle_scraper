@@ -301,6 +301,32 @@ def test_load_effective_requirements_applies_the_db_override(db):
     assert load_effective_requirements(db).max_post_age_days == 90
 
 
+def test_requirements_override_is_not_read_again_until_it_changes(db):
+    from sqlalchemy import event
+
+    from circle_leads.storage.settings_store import (
+        REQUIREMENTS_KEY, get_requirements_override, set_setting,
+    )
+
+    statements: list[str] = []
+
+    def _record(conn, cursor, statement, *args):
+        statements.append(" ".join(statement.split()).lower())
+
+    event.listen(db.engine, "before_cursor_execute", _record)
+    try:
+        assert get_requirements_override(db) is None
+        assert get_requirements_override(db) is None
+        reads = [q for q in statements if q.startswith("select") and "from settings" in q]
+        assert len(reads) == 1
+        set_setting(db, REQUIREMENTS_KEY, '{"max_post_age_days": 90}')
+        assert get_requirements_override(db)["max_post_age_days"] == 90
+        reads = [q for q in statements if q.startswith("select") and "from settings" in q]
+        assert len(reads) == 2
+    finally:
+        event.remove(db.engine, "before_cursor_execute", _record)
+
+
 def test_load_effective_requirements_ignores_a_corrupt_override(db):
     from circle_leads.storage.settings_store import load_effective_requirements
     from circle_leads.storage.settings_store import REQUIREMENTS_KEY

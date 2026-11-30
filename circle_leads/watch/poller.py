@@ -65,6 +65,40 @@ MAX_PAGES = 5
 # a draft is released, so "greater than the watermark" is not enough on its own.
 RECENT_IDS_KEPT = 200
 
+# recent_ids is the wide column on watch_state (a JSON list, a few hundred
+# bytes on a community that has been read). This process is the only writer.
+# The list is remembered here so a check does not download it again; a miss
+# (first look after start, or another database) loads that column alone.
+_recent_ids_cache: dict[tuple[str, int], list] = {}
+
+
+def _recent_cache_key(db: Database, watch_id: int) -> tuple[str, int]:
+    return (getattr(db, "url", None) or str(id(db)), watch_id)
+
+
+def _recent_ids_for(db: Database, s, rows: list) -> dict[int, list]:
+    found: dict[int, list] = {}
+    missing: list[int] = []
+    for row in rows:
+        hit = _recent_ids_cache.get(_recent_cache_key(db, row.id))
+        if hit is None:
+            missing.append(row.id)
+        else:
+            found[row.id] = list(hit)
+    if missing:
+        loaded = s.execute(
+            select(WatchState.id, WatchState.recent_ids).where(WatchState.id.in_(missing))
+        ).all()
+        for watch_id, raw in loaded:
+            ids = list(raw or [])
+            _recent_ids_cache[_recent_cache_key(db, watch_id)] = ids
+            found[watch_id] = list(ids)
+    return found
+
+
+def _remember_recent_ids(db: Database, watch_id: int, ids: list) -> None:
+    _recent_ids_cache[_recent_cache_key(db, watch_id)] = list(ids or [])
+
 # A member the home feed refuses is read space by space. Seen on 2026-09-29:
 # onstartups, talentcollective, future-of-saas and engage.techsoup answered
 # home_page_posts with 401 "You cannot perform this action." to sessions that
@@ -380,15 +414,20 @@ def due_states(db: Database, limit: int = 500) -> list[dict]:
                 WatchState.mode,
                 WatchState.tier,
                 WatchState.last_post_id,
-                WatchState.recent_ids,
                 WatchState.etag,
                 WatchState.consecutive_errors,
+                WatchState.last_status,
+                WatchState.last_new_at,
+                WatchState.created_at,
+                WatchState.posts_seen,
+                WatchState.leads_found,
             ))
             .where(WatchState.next_check_at <= _now())
             .where(reading_enabled(WatchState.host))
             .order_by(WatchState.next_check_at.asc())
             .limit(limit)
         ).all()
+        watermarks = _recent_ids_for(db, s, rows)
         return [
             {
                 "id": r.id,
@@ -397,9 +436,14 @@ def due_states(db: Database, limit: int = 500) -> list[dict]:
                 "mode": r.mode,
                 "tier": r.tier,
                 "last_post_id": r.last_post_id,
-                "recent_ids": list(r.recent_ids or []),
+                "recent_ids": watermarks.get(r.id, []),
                 "etag": r.etag,
                 "consecutive_errors": r.consecutive_errors,
+                "last_status": r.last_status,
+                "last_new_at": r.last_new_at,
+                "created_at": r.created_at,
+                "posts_seen": r.posts_seen,
+                "leads_found": r.leads_found,
             }
             for r in rows
         ]
@@ -911,27 +955,37 @@ def _finish(db: Database, state: dict, outcome: WatchOutcome, tuning: WatchTunin
             seeded: bool = False) -> WatchOutcome:
     """Write the result back. The watermark moves only on a successful read.
 
-    Mode, tier and the counters are re-read, so a join or a tier change made
-    after this batch was loaded is what gets scheduled. ``recent_ids`` is the
-    wide column on the row and is selected only when this check has ids to
-    append. A quiet 304 does not download it, and nothing is loaded with
-    ``session.get`` (that pulled every column, aliases and all, on every check).
+    Mode, tier and the error counter are re-read, so a join or a tier change
+    made after this batch was loaded is what gets scheduled. The watermark and
+    the counters only this process writes travel in ``state`` and are not
+    selected again. ``recent_ids`` stays off this query: the batch already has
+    it, from the process cache or from a one-column load on a miss.
     """
     now = _now()
-    columns = [
-        WatchState.mode,
-        WatchState.last_status,
-        WatchState.consecutive_errors,
-        WatchState.tier,
-        WatchState.last_new_at,
-        WatchState.created_at,
-        WatchState.host,
-        WatchState.community_id,
-        WatchState.last_post_id,
-        WatchState.posts_seen,
-        WatchState.leads_found,
-    ]
-    if seen_ids:
+    # Another process can change these during the HTTP call (a join, a stored
+    # session, the half-hourly resync running elsewhere).
+    fresh = {
+        "mode": WatchState.mode,
+        "tier": WatchState.tier,
+        "consecutive_errors": WatchState.consecutive_errors,
+        "host": WatchState.host,
+        "community_id": WatchState.community_id,
+    }
+    # Only this process writes these. Callers that did not put them on
+    # ``state`` (older tests) still select them.
+    carried = {
+        "last_status": WatchState.last_status,
+        "last_new_at": WatchState.last_new_at,
+        "created_at": WatchState.created_at,
+        "last_post_id": WatchState.last_post_id,
+        "posts_seen": WatchState.posts_seen,
+        "leads_found": WatchState.leads_found,
+    }
+    columns = [column for column in fresh.values()]
+    for name, column in carried.items():
+        if name not in state:
+            columns.append(column)
+    if seen_ids and "recent_ids" not in state:
         columns.append(WatchState.recent_ids)
 
     cookie_died = False
@@ -943,18 +997,26 @@ def _finish(db: Database, state: dict, outcome: WatchOutcome, tuning: WatchTunin
         ).one_or_none()
         if row is None:
             return outcome
+
+        def field(name):
+            if name in fresh:
+                return getattr(row, name)
+            if name in state:
+                return state[name]
+            return getattr(row, name)
+
         cookie_died = (
             outcome.status == "unauthorized"
-            and row.mode == WatchMode.COOKIE.value
-            and (row.last_status or "") != "unauthorized"
+            and field("mode") == WatchMode.COOKIE.value
+            and (field("last_status") or "") != "unauthorized"
         )
-        died_host = row.host
-        died_community = row.community_id
+        died_host = field("host")
+        died_community = field("community_id")
 
         if outcome.status in ("ok", "not_modified"):
             consecutive = 0
         else:
-            consecutive = (row.consecutive_errors or 0) + 1
+            consecutive = (field("consecutive_errors") or 0) + 1
 
         values: dict = {
             "last_checked_at": now,
@@ -966,39 +1028,40 @@ def _finish(db: Database, state: dict, outcome: WatchOutcome, tuning: WatchTunin
         if etag is not None:
             values["etag"] = etag
 
-        tier = row.tier
+        tier = field("tier")
         membership: bool | None = None
 
         def is_member() -> bool:
             nonlocal membership
             if membership is None:
-                membership = _is_member(s, row.community_id, row.host)
+                membership = _is_member(s, field("community_id"), field("host"))
             return membership
 
         if seen_ids:
             ids = [i for i in seen_ids if i is not None]
-            keep = list(row.recent_ids or []) + ids
+            previous = state["recent_ids"] if "recent_ids" in state else row.recent_ids
+            keep = list(previous or []) + ids
             values["recent_ids"] = keep[-RECENT_IDS_KEPT:]
             numeric = [i for i in ids if isinstance(i, int)]
             if numeric:
-                values["last_post_id"] = max([row.last_post_id or 0] + numeric)
+                values["last_post_id"] = max([field("last_post_id") or 0] + numeric)
             if not seeded:
-                values["posts_seen"] = (row.posts_seen or 0) + outcome.new_posts
-                values["leads_found"] = (row.leads_found or 0) + outcome.leads
+                values["posts_seen"] = (field("posts_seen") or 0) + outcome.new_posts
+                values["leads_found"] = (field("leads_found") or 0) + outcome.leads
                 values["last_new_at"] = now
                 tier = "fast"
         elif outcome.status in ("ok", "not_modified"):
-            quiet_since = row.last_new_at or row.created_at or now
+            quiet_since = field("last_new_at") or field("created_at") or now
             if now - quiet_since > timedelta(days=tuning.quiet_days) and not is_member():
                 tier = "slow"
         values["tier"] = tier
 
         # A feed that refuses us anonymously may still answer with the session
         # we already hold; one that refuses both is not worth a fast cycle.
-        mode = row.mode
+        mode = field("mode")
         if outcome.status == "unauthorized" and mode == WatchMode.ANON.value:
             has_session = s.scalar(
-                select(ReplaySession.id).where(ReplaySession.host == row.host)
+                select(ReplaySession.id).where(ReplaySession.host == field("host"))
             )
             mode = WatchMode.COOKIE.value if has_session else WatchMode.OFF.value
         elif outcome.status == "notfound":
@@ -1035,6 +1098,10 @@ def _finish(db: Database, state: dict, outcome: WatchOutcome, tuning: WatchTunin
             .values(**values)
             .execution_options(synchronize_session=False)
         )
+        if "recent_ids" in values:
+            _remember_recent_ids(db, state["id"], values["recent_ids"])
+        elif "recent_ids" in state:
+            _remember_recent_ids(db, state["id"], state["recent_ids"])
     if cookie_died:
         from circle_leads.notify.cookies import report_cookie_death
         report_cookie_death(db, died_host, community_id=died_community)

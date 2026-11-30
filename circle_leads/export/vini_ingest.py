@@ -563,7 +563,9 @@ def release_leads_sent_without_author_identity(session: Session) -> int:
     with ``source_author_id``. Leads whose author still has no id stay put:
     there is nothing new to send until a later read fills the id in.
     """
-    if session.get(Setting, RESEND_WITH_AUTHOR_KEY) is not None:
+    # The key is a flag. Loading the row pulled value and updated_at on every
+    # watcher drain, which is one of these per batch.
+    if session.scalar(select(Setting.key).where(Setting.key == RESEND_WITH_AUTHOR_KEY)) is not None:
         return 0
     leads = list(session.scalars(
         select(Lead)

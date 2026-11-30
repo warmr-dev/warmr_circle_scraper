@@ -1219,8 +1219,15 @@ def test_due_states_leaves_the_unread_columns_behind(db, community):
     statements = _sql(db, lambda: due_states(db))
     selected = [q for q in statements if "from watch_state" in q and q.startswith("select")]
     assert selected
-    assert all("last_detail" not in q and "posts_seen" not in q for q in selected)
-    assert any("recent_ids" in q for q in selected)
+    batch = [q for q in selected if "next_check_at" in q]
+    assert batch
+    # The batch carries the small counters finish used to re-read. The watermark
+    # is not one of them: a cold cache loads that column on its own.
+    assert all("recent_ids" not in q and "last_detail" not in q for q in batch)
+    assert any("posts_seen" in q for q in batch)
+    assert any("recent_ids" in q and "posts_seen" not in q for q in selected)
+    again = _sql(db, lambda: due_states(db))
+    assert not any("recent_ids" in q for q in again)
 
 
 def test_a_public_fast_community_waits_five_minutes_and_a_member_two(db, community, monkeypatch):

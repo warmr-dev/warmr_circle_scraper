@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Iterator
 from urllib.parse import urlsplit
 
-from sqlalchemy import create_engine, make_url, select
+from sqlalchemy import create_engine, func, make_url, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, defer, sessionmaker
 
@@ -319,6 +319,20 @@ def hamming_distance(a: str, b: str) -> int:
     if not a or not b or len(a) != len(b):
         return 999
     return bin(int(a, 16) ^ int(b, 16)).count("1")
+
+
+def simhash_bands(value: str, threshold: int) -> list[tuple[int, str]]:
+    """Non-overlapping pieces of a 16-nibble simhash.
+
+    Eight 8-bit bands are enough for distance <= 7: one band is unchanged.
+    Sixteen 4-bit bands cover distance <= 15, which is the short-text
+    threshold. The pieces are hex so the same predicate runs on SQLite and
+    Postgres (``substr``), and a pair inside the threshold always shares one.
+    """
+    width = 2 if threshold <= 7 else 1
+    if not value or len(value) % width:
+        return []
+    return [(i, value[i:i + width]) for i in range(0, len(value), width)]
 
 
 # Circle's own directory pages: many unrelated communities are listed under
@@ -766,6 +780,7 @@ def find_near_duplicate(
             Post.dedup_hash == post.dedup_hash,
             Post.id < post.id,
         )
+        .options(defer(Post.content), defer(Post.classification_audit))
         .order_by(Post.id)
     )
     if exact:
@@ -774,23 +789,32 @@ def find_near_duplicate(
     if threshold is None:
         threshold = near_duplicate_threshold(post.content)
 
-    # Select ids and hashes only -- hydrating every row as an ORM entity made
-    # classification quadratic in table size.
-    rows = session.execute(
-        select(Post.id, Post.simhash).where(
-            Post.community_id == post.community_id,
-            # Earlier posts only, as the docstring always said: the oldest copy
-            # is the original. With "any other post", re-judging an original
-            # after its repost filed each lead as the other's duplicate, and
-            # both vanished from the lead list.
-            Post.id < post.id,
-            Post.simhash.is_not(None),
-        )
-        .order_by(Post.id)
-    ).all()
+    # Bands keep the Hamming check exact and stop this from returning every
+    # hash in the community. Callers only need the matched post's lead, so
+    # the body and the audit stay off that one row too.
+    bands = simhash_bands(post.simhash, threshold)
+    query = select(Post.id, Post.simhash).where(
+        Post.community_id == post.community_id,
+        # Earlier posts only, as the docstring always said: the oldest copy
+        # is the original. With "any other post", re-judging an original
+        # after its repost filed each lead as the other's duplicate, and
+        # both vanished from the lead list.
+        Post.id < post.id,
+        Post.simhash.is_not(None),
+    )
+    if bands:
+        query = query.where(or_(*(
+            func.substr(Post.simhash, start + 1, len(piece)) == piece
+            for start, piece in bands
+        )))
+    rows = session.execute(query.order_by(Post.id)).all()
     for other_id, other_simhash in rows:
         if hamming_distance(post.simhash, other_simhash) <= threshold:
-            return session.get(Post, other_id)
+            return session.scalar(
+                select(Post)
+                .where(Post.id == other_id)
+                .options(defer(Post.content), defer(Post.classification_audit))
+            )
     return None
 
 

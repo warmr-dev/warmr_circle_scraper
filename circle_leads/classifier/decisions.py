@@ -7,6 +7,7 @@ from datetime import timedelta
 from urllib.parse import urldefrag
 
 from sqlalchemy import or_, select
+from sqlalchemy.orm import defer
 
 from circle_leads.classifier.ai_classifier import POLICY_VERSION, SCOUT_POLICY_REF, VALIDATION_POLICY_VERSION
 from circle_leads.classifier.lead_classifier import ClassificationResult, classify
@@ -25,7 +26,7 @@ def context_for_post(session, post, supplied=None):
     if clauses:
         siblings = session.scalars(select(Post).where(
             Post.community_id == post.community_id, Post.id != post.id, or_(*clauses)
-        ).order_by(Post.published_at, Post.id)).all()
+        ).options(defer(Post.classification_audit)).order_by(Post.published_at, Post.id)).all()
         for sibling in siblings:
             items.append({'source_id': f'post:{sibling.id}', 'content': sibling.content,
                           'author_id': sibling.author_id,
